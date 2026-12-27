@@ -16,6 +16,7 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 import telebot
 import psycopg
+from mail_bridge import MailBridge, init_schema as init_mail_schema
 from psycopg.conninfo import conninfo_to_dict
 
 # Optional document readers
@@ -158,6 +159,10 @@ def prepare_database():
                 cur.execute("INSERT INTO bot_settings (id) VALUES (1) ON CONFLICT DO NOTHING")
     except Exception:
         raise RuntimeError("Postgres database initialization failed") from None
+    try:
+        init_mail_schema(pg_connect)
+    except Exception:
+        raise RuntimeError("Mailbox database initialization failed") from None
     logger.info("Postgres database initialized")
 
 
@@ -323,10 +328,10 @@ def download_telegram_file(file_id):
     return bot.download_file(info.file_path), info.file_path
 
 
-def send_long(chat_id, text):
+def send_long(chat_id, text, reply_markup=None):
     text = text or "لا يوجد رد."
     for i in range(0, len(text), 4000):
-        bot.send_message(chat_id, text[i:i + 4000])
+        bot.send_message(chat_id, text[i:i + 4000], reply_markup=reply_markup if i+4000 >= len(text) else None, protect_content=bool(reply_markup))
 
 # ============================================================
 # Flask Endpoints
@@ -378,6 +383,8 @@ def register_webhook():
 # ============================================================
 # Telegram Handlers (Pure Conversational Bot)
 # ============================================================
+mail_bridge = MailBridge(app, bot, pg_connect, WEBHOOK_HOST, bool(DATABASE_URL))
+
 if bot:
     @bot.message_handler(commands=["start"])
     def cmd_start(message):
@@ -394,7 +401,7 @@ if bot:
             "في أي استفسار، وتحليل الكود، وقراءة الملفات البرمجية والمستندات (PDF/DOCX) وتحليل الصور عند إرسالها."
         )
         reply = ask_ai(prompt, conversation_id=f"tg-{message.from_user.id}")
-        send_long(message.chat.id, reply or f"أهلاً بك يا {message.from_user.first_name} في {BOT_NAME}! كيف يمكنني مساعدتك اليوم؟")
+        send_long(message.chat.id, reply or f"أهلاً بك يا {message.from_user.first_name} في {BOT_NAME}! كيف يمكنني مساعدتك اليوم؟", reply_markup=mail_bridge.keyboard(message))
 
     @bot.message_handler(content_types=["photo"])
     def handle_photo(message):
@@ -444,5 +451,6 @@ if bot:
 # ============================================================
 if __name__ == "__main__":
     prepare_database()
+    mail_bridge.start()
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
