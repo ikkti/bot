@@ -15,6 +15,8 @@ import requests
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import telebot
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
 
 # Optional document readers
 try:
@@ -81,6 +83,7 @@ ENDPOINT_PATH = "/api/bot"
 
 DB_DIR = os.environ.get("DB_DIR", os.path.dirname(os.path.abspath(__file__)))
 DB = os.path.join(DB_DIR, "bot_data.json")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 
 MAX_DOWNLOAD_MB = int(os.environ.get("MAX_DOWNLOAD_MB", "15"))
 MAX_TEXT_CHARS = int(os.environ.get("MAX_TEXT_CHARS", "60000"))
@@ -129,20 +132,58 @@ def save_db(data):
         logger.exception("DB SAVE ERROR: %s", exc)
 
 
+def pg_connect():
+    opts = conninfo_to_dict(DATABASE_URL)
+    if opts.get("sslmode", "require") not in {"require", "verify-ca", "verify-full"}:
+        raise RuntimeError("Postgres must use TLS")
+    opts.setdefault("sslmode", "require")
+    opts.setdefault("connect_timeout", "8")
+    return psycopg.connect(**opts)
+
+
+def prepare_database():
+    if not DATABASE_URL:
+        return
+    try:
+        with pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""CREATE TABLE IF NOT EXISTS bot_users (
+                    telegram_user_id BIGINT PRIMARY KEY,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )""")
+                cur.execute("""CREATE TABLE IF NOT EXISTS bot_settings (
+                    id SMALLINT PRIMARY KEY CHECK (id = 1),
+                    notify BOOLEAN NOT NULL DEFAULT TRUE
+                )""")
+                cur.execute("INSERT INTO bot_settings (id) VALUES (1) ON CONFLICT DO NOTHING")
+    except Exception:
+        raise RuntimeError("Postgres database initialization failed") from None
+    logger.info("Postgres database initialized")
+
+
 def remember_user(user):
-    data = load_db()
-    if user.id not in data["users"]:
-        data["users"].append(user.id)
-        save_db(data)
-        if data.get("notify", True) and ADMIN:
-            try:
-                bot.send_message(
-                    ADMIN,
-                    f"🆕 مستخدم جديد: {user.first_name}\n🆔: `{user.id}`",
-                    parse_mode="Markdown"
-                )
-            except Exception:
-                pass
+    if DATABASE_URL:
+        with pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""INSERT INTO bot_users (telegram_user_id) VALUES (%s)
+                    ON CONFLICT DO NOTHING RETURNING telegram_user_id""", (user.id,))
+                is_new = cur.fetchone() is not None
+                cur.execute("SELECT notify FROM bot_settings WHERE id = 1")
+                row = cur.fetchone()
+                notify = bool(row and row[0])
+    else:
+        data = load_db()
+        is_new = user.id not in data["users"]
+        if is_new:
+            data["users"].append(user.id)
+            save_db(data)
+        notify = data.get("notify", True)
+    if is_new and notify and ADMIN:
+        try:
+            bot.send_message(ADMIN, f"🆕 مستخدم جديد: {user.first_name}\n🆔: {user.id}")
+        except Exception:
+            pass
+
 
 # ============================================================
 # AI Functions
@@ -313,16 +354,23 @@ def webhook():
 def index():
     # Health check does not expose tokens, webhook URLs or credentials.
     return jsonify({"status": "online", "bot": BOT_NAME,
-                    "webhook_ready": webhook_configured()})
+                    "webhook_ready": webhook_configured(),
+                    "database": "postgres" if DATABASE_URL else "local"})
 
 
 def register_webhook():
     """Register only on explicit cutover; never run from a public HTTP endpoint."""
     if os.environ.get("ALTARE_ENV", "").lower() == "preview":
         raise RuntimeError("Webhook registration is forbidden on preview deployments")
+    if os.environ.get("ALTARE_ENV", "").lower() == "production" and not DATABASE_URL:
+        raise RuntimeError("Connect the Altare PostgreSQL database before registration")
     if not bot or not webhook_configured():
         raise RuntimeError("Set TELEGRAM_BOT_TOKEN, WEBHOOK_SECRET and a valid HTTPS WEBHOOK_HOST or ALTARE_URL")
-    if not bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET):
+    try:
+        registered = bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET)
+    except Exception:
+        raise RuntimeError("Telegram webhook registration failed") from None
+    if not registered:
         raise RuntimeError("Telegram webhook registration failed")
     logger.info("Telegram webhook registered")
 
@@ -395,5 +443,6 @@ if bot:
 # Entry Point
 # ============================================================
 if __name__ == "__main__":
+    prepare_database()
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
