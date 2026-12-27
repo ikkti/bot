@@ -9,4 +9,4 @@ fi
 if [ "${REGISTER_WEBHOOK:-0}" = "1" ] && [ "${ALTARE_ENV:-production}" != "preview" ]; then
     python -c 'from app import register_webhook; register_webhook()' || { echo "Telegram webhook registration failed; check private environment variables." >&2; }
 fi
-exec python -m gunicorn --bind "0.0.0.0:${PORT:-8080}" --workers 1 --timeout 120 --access-logfile - --config gunicorn-mail.conf.py app:app
+exec python -m gunicorn --bind "0.0.0.0:${PORT:-8080}" --workers 1 --threads 4 --timeout 120 --access-logfile - --config gunicorn-mail.conf.py app:app

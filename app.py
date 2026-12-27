@@ -9,6 +9,7 @@ import base64
 import mimetypes
 import re
 import hmac
+import threading
 from urllib.parse import urlsplit
 
 import requests
@@ -17,6 +18,7 @@ from flask_cors import CORS
 import telebot
 import psycopg
 from mail_bridge import MailBridge, init_schema as init_mail_schema
+from star_gateway import StarGateway, init_schema as init_star_schema
 from psycopg.conninfo import conninfo_to_dict
 
 # Optional document readers
@@ -103,6 +105,7 @@ DEFAULT_DB = {
 }
 
 conversations = {}
+normal_webhook_lock = threading.Lock()
 
 # ============================================================
 # Database Functions
@@ -161,8 +164,9 @@ def prepare_database():
         raise RuntimeError("Postgres database initialization failed") from None
     try:
         init_mail_schema(pg_connect)
+        init_star_schema(pg_connect)
     except Exception:
-        raise RuntimeError("Mailbox database initialization failed") from None
+        raise RuntimeError("Extension database initialization failed") from None
     logger.info("Postgres database initialized")
 
 
@@ -347,7 +351,19 @@ def webhook():
         raw = request.get_data().decode("utf-8")
         update = telebot.types.Update.de_json(raw)
         if update:
-            bot.process_new_updates([update])
+            if update.pre_checkout_query and star_gateway.available:
+                star_gateway.pre_checkout(update.pre_checkout_query)
+            elif update.message and getattr(update.message, "successful_payment", None) and star_gateway.available:
+                star_gateway.paid(update.message)
+            elif update.message and getattr(update.message, "refunded_payment", None) and star_gateway.available:
+                star_gateway.refunded(update.message)
+            else:
+                if not normal_webhook_lock.acquire(timeout=1):
+                    return "Busy; retry", 503
+                try:
+                    bot.process_new_updates([update])
+                finally:
+                    normal_webhook_lock.release()
         return "OK", 200
     except Exception:
         logger.warning("Telegram webhook processing failed")
@@ -372,7 +388,7 @@ def register_webhook():
     if not bot or not webhook_configured():
         raise RuntimeError("Set TELEGRAM_BOT_TOKEN, WEBHOOK_SECRET and a valid HTTPS WEBHOOK_HOST or ALTARE_URL")
     try:
-        registered = bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET)
+        registered = bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET, allowed_updates=["message", "callback_query", "pre_checkout_query"], max_connections=4)
     except Exception:
         raise RuntimeError("Telegram webhook registration failed") from None
     if not registered:
@@ -384,6 +400,7 @@ def register_webhook():
 # Telegram Handlers (Pure Conversational Bot)
 # ============================================================
 mail_bridge = MailBridge(app, bot, pg_connect, WEBHOOK_HOST, bool(DATABASE_URL))
+star_gateway = StarGateway(bot, pg_connect, ADMIN, bool(DATABASE_URL))
 
 if bot:
     @bot.message_handler(commands=["start"])
@@ -401,7 +418,7 @@ if bot:
             "في أي استفسار، وتحليل الكود، وقراءة الملفات البرمجية والمستندات (PDF/DOCX) وتحليل الصور عند إرسالها."
         )
         reply = ask_ai(prompt, conversation_id=f"tg-{message.from_user.id}")
-        send_long(message.chat.id, reply or f"أهلاً بك يا {message.from_user.first_name} في {BOT_NAME}! كيف يمكنني مساعدتك اليوم؟", reply_markup=mail_bridge.keyboard(message))
+        send_long(message.chat.id, reply or f"أهلاً بك يا {message.from_user.first_name} في {BOT_NAME}! كيف يمكنني مساعدتك اليوم؟", reply_markup=star_gateway.welcome(message, mail_bridge.keyboard(message)))
 
     @bot.message_handler(content_types=["photo"])
     def handle_photo(message):
