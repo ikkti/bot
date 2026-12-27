@@ -4,6 +4,8 @@ import email
 import hashlib
 import imaplib
 import ipaddress
+import io
+import mimetypes
 import logging
 import os
 import re
@@ -21,10 +23,15 @@ from cryptography.fernet import Fernet
 from flask import Response, request
 from imapclient import IMAPClient
 from telebot import types
+from telebot.apihelper import ApiTelegramException
 
 log = logging.getLogger(__name__)
 logging.getLogger('imapclient').setLevel(logging.WARNING)
 MAX_ACCOUNTS = 8  # Free PostgreSQL supports at most 25 concurrent connections.
+MAX_RAW_WITH_FILES = 25 * 1024 * 1024
+MAX_FILE = 10 * 1024 * 1024
+MAX_FILES_TOTAL = 15 * 1024 * 1024
+MAX_FILES = 10
 TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{40,64}$')
 HOST_RE = re.compile(r'^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$')
 
@@ -86,6 +93,9 @@ def init_schema(connect):
             include_body BOOLEAN NOT NULL, uidvalidity BIGINT NOT NULL,
             last_uid BIGINT NOT NULL, linked_at TIMESTAMPTZ DEFAULT now()
         )''')
+        cur.execute('ALTER TABLE linked_mailboxes ADD COLUMN IF NOT EXISTS include_attachments BOOLEAN NOT NULL DEFAULT FALSE')
+        cur.execute('ALTER TABLE linked_mailboxes ADD COLUMN IF NOT EXISTS delivery_uid BIGINT')
+        cur.execute('ALTER TABLE linked_mailboxes ADD COLUMN IF NOT EXISTS delivery_step INTEGER NOT NULL DEFAULT 0')
         cur.execute('''CREATE TABLE IF NOT EXISTS mail_link_tokens (
             digest TEXT PRIMARY KEY, user_id BIGINT UNIQUE NOT NULL,
             expires_at TIMESTAMPTZ NOT NULL
@@ -141,6 +151,53 @@ def mail_text(raw, include_body, truncated=False):
         body = ''
     return header + ('\n\n' + body if body else '\n\nلا يوجد نص قابل للعرض. افتح بريدك للمرفقات.')
 
+def _attachment_name(part, index):
+    name = part.get_filename() or ''
+    name = re.split(r'[/\\]', str(name))[-1]
+    name = re.sub(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]', '', name).strip(' .')
+    if not name:
+        suffix = mimetypes.guess_extension(part.get_content_type()) or '.bin'
+        name = f'attachment-{index}{suffix}'
+    return name[:160]
+
+
+def _attachment_parts(msg):
+    """Only embedded MIME files; never fetch remote HTML image URLs."""
+    def visit(part, root=False):
+        disposition = part.get_content_disposition()
+        is_file = (disposition == 'attachment' or part.get_filename() is not None or
+                   (part.get_content_maintype() == 'image' and (root or part.get('Content-ID') or disposition == 'inline')))
+        if is_file:
+            yield part
+            return
+        if part.get_content_maintype() == 'multipart':
+            for child in part.iter_parts():
+                yield from visit(child)
+    yield from visit(msg, True)
+
+
+def _attachments(raw):
+    msg = email.message_from_bytes(raw, policy=policy.default)
+    files, skipped, total = [], 0, 0
+    for idx, part in enumerate(_attachment_parts(msg), 1):
+        if len(files) >= MAX_FILES:
+            skipped += 1
+            continue
+        try:
+            if part.get_content_type() == 'message/rfc822':
+                payload = part.get_payload()
+                data = payload[0].as_bytes(policy=policy.SMTP) if isinstance(payload, list) and payload else None
+            else:
+                data = part.get_payload(decode=True)
+            if not data or len(data) > MAX_FILE or total + len(data) > MAX_FILES_TOTAL:
+                skipped += 1
+                continue
+            files.append((_attachment_name(part, idx), data))
+            total += len(data)
+        except Exception:
+            skipped += 1
+    return files, skipped
+
 
 def _response(content, code=200, script='', nonce=None):
     nonce = nonce or secrets.token_urlsafe(18)
@@ -160,6 +217,7 @@ class MailBridge:
         if bot and self.available:
             bot.register_message_handler(self.command, commands=['mail'])
             bot.register_callback_query_handler(self.disconnect, func=lambda q: q.data == 'mail_disconnect')
+            bot.register_callback_query_handler(self.toggle_attachments, func=lambda q: q.data in ('mail_files_on', 'mail_files_off'))
 
     @staticmethod
     def is_owner(message):
@@ -174,14 +232,18 @@ class MailBridge:
             with self.connect() as conn, conn.cursor() as cur:
                 cur.execute('DELETE FROM mail_link_tokens WHERE expires_at < now() OR user_id = %s', (user_id,))
                 cur.execute("INSERT INTO mail_link_tokens(digest,user_id,expires_at) VALUES (%s,%s,now()+interval '10 minutes')", (_hash(token), user_id))
-                cur.execute('SELECT 1 FROM linked_mailboxes WHERE user_id=%s', (user_id,))
-                linked = bool(cur.fetchone())
+                cur.execute('SELECT include_attachments FROM linked_mailboxes WHERE user_id=%s', (user_id,))
+                linked = cur.fetchone()
         except Exception:
             log.warning('Mailbox setup link unavailable')
             return None
         kb = types.InlineKeyboardMarkup()
         kb.add(types.InlineKeyboardButton('📩 صندوق البريد الإلكتروني', url=f'{self.origin}/mail/setup#{token}'))
-        if linked:
+        if linked is not None:
+            if linked[0]:
+                kb.add(types.InlineKeyboardButton('إيقاف إرسال المرفقات', callback_data='mail_files_off'))
+            else:
+                kb.add(types.InlineKeyboardButton('📎 تفعيل نقل الصور والمرفقات', callback_data='mail_files_on'))
             kb.add(types.InlineKeyboardButton('إلغاء ربط البريد', callback_data='mail_disconnect'))
         return kb
 
@@ -193,6 +255,23 @@ class MailBridge:
             self.bot.send_message(message.chat.id, 'إعداد صندوقك الخاص. الرابط صالح 10 دقائق ويعمل مرة واحدة فقط.', reply_markup=kb, protect_content=True)
         else:
             self.bot.send_message(message.chat.id, 'تعذر فتح إعدادات البريد حالياً.')
+
+    def toggle_attachments(self, q):
+        if not q.message or q.message.chat.type != 'private' or q.message.chat.id != q.from_user.id:
+            self.bot.answer_callback_query(q.id, 'غير متاح')
+            return
+        enable = q.data == 'mail_files_on'
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute('UPDATE linked_mailboxes SET include_attachments=%s WHERE user_id=%s RETURNING user_id', (enable, q.from_user.id))
+            updated = cur.fetchone() is not None
+        if not updated:
+            self.bot.answer_callback_query(q.id, 'لا يوجد صندوق مرتبط')
+            return
+        self.bot.answer_callback_query(q.id, 'تم تحديث إعداد المرفقات')
+        self.bot.send_message(q.from_user.id,
+            '✅ تم تفعيل نقل الصور والمرفقات من الرسائل الجديدة إلى محادثتك الخاصة. الحد 10 MB للملف و15 MB للرسالة. المرفقات تُرسل كملفات أصلية، ولا تُخزن في الخادم. لا تفتح ملفات مجهولة المصدر. للإيقاف استخدم /mail.'
+            if enable else 'تم إيقاف نقل الصور والمرفقات. ستبقى إشعارات البريد النصية تعمل.',
+            protect_content=True)
 
     def disconnect(self, q):
         if not q.message or q.message.chat.type != 'private' or q.message.chat.id != q.from_user.id:
@@ -209,7 +288,7 @@ class MailBridge:
             return _response('<h1>البريد غير متاح حالياً</h1>', 503)
         if request.method == 'GET':
             nonce = secrets.token_urlsafe(18)
-            content = '''<h1>📩 ربط صندوق بريدك</h1><p class="note">هذا الرابط مخصص لحسابك في تيليجرام، وتنتهي صلاحيته بعد 10 دقائق. لن ننقل الرسائل القديمة ولن نغير حالة قراءتها.</p><form method="post" action="/mail/setup" autocomplete="off"><input type="hidden" name="token" id="link-token"><label>خادم البريد الوارد IMAP</label><input class="ltr" name="host" maxlength="253" placeholder="imap.example.com" required><label>المنفذ (TLS)</label><input class="ltr" name="port" value="993" inputmode="numeric" readonly><label>البريد أو اسم مستخدم الصندوق</label><input class="ltr" name="username" maxlength="320" placeholder="info@krar.top" required autocapitalize="none"><label>كلمة مرور البريد أو كلمة مرور التطبيق</label><input class="ltr" name="password" type="password" maxlength="512" autocomplete="new-password" required><label>المجلد</label><input class="ltr" name="folder" value="INBOX" maxlength="100" required><label><input type="checkbox" name="body" value="yes" checked>إرسال نص الرسالة إلى تيليجرام (بدون مرفقات)</label><small>محادثات البوت في تيليجرام ليست مشفرة من طرف إلى طرف. يمكنك اختيار العنوان والمرسل فقط بإلغاء هذا الخيار. كلمة المرور مشفرة في الخادم ولا تُرسل إلى تيليجرام.</small><label><input required type="checkbox" name="consent" value="yes">أنا أملك هذا الصندوق أو مخوّل بربطه وأوافق على وصول رسائله إلى محادثتي الخاصة.</label><button id="save" disabled>ربط صندوق البريد</button><p id="status" class="error">افتح الصفحة من زر صندوق البريد في البوت.</p></form>'''
+            content = '''<h1>📩 ربط صندوق بريدك</h1><p class="note">هذا الرابط مخصص لحسابك في تيليجرام، وتنتهي صلاحيته بعد 10 دقائق. لن ننقل الرسائل القديمة ولن نغير حالة قراءتها.</p><form method="post" action="/mail/setup" autocomplete="off"><input type="hidden" name="token" id="link-token"><label>خادم البريد الوارد IMAP</label><input class="ltr" name="host" maxlength="253" placeholder="imap.example.com" required><label>المنفذ (TLS)</label><input class="ltr" name="port" value="993" inputmode="numeric" readonly><label>البريد أو اسم مستخدم الصندوق</label><input class="ltr" name="username" maxlength="320" placeholder="info@krar.top" required autocapitalize="none"><label>كلمة مرور البريد أو كلمة مرور التطبيق</label><input class="ltr" name="password" type="password" maxlength="512" autocomplete="new-password" required><label>المجلد</label><input class="ltr" name="folder" value="INBOX" maxlength="100" required><label><input type="checkbox" name="body" value="yes" checked>إرسال نص الرسالة إلى تيليجرام</label><label><input type="checkbox" name="attachments" value="yes">نقل الصور والمرفقات إلى محادثتي الخاصة (10 MB لكل ملف و15 MB للرسالة)</label><small>محادثات البوت في تيليجرام ليست مشفرة من طرف إلى طرف. يمكنك إلغاء النص والمرفقات للاكتفاء بالعنوان والمرسل. المرفقات تصل كملفات أصلية؛ لا تفتح الملفات مجهولة المصدر. كلمة المرور مشفرة في الخادم ولا تُرسل إلى تيليجرام.</small><label><input required type="checkbox" name="consent" value="yes">أنا أملك هذا الصندوق أو مخوّل بربطه وأوافق على وصول رسائله إلى محادثتي الخاصة.</label><button id="save" disabled>ربط صندوق البريد</button><p id="status" class="error">افتح الصفحة من زر صندوق البريد في البوت.</p></form>'''
             script = f'''<script nonce="{nonce}">const token=location.hash.slice(1);if(/^[A-Za-z0-9_-]{{40,64}}$/.test(token)){{document.getElementById('link-token').value=token;document.getElementById('save').disabled=false;document.getElementById('status').textContent='';history.replaceState(null,'',location.pathname);}}</script>'''
             return _response(content, script=script, nonce=nonce)
         if (request.content_length or 0) > 12000:
@@ -239,6 +318,7 @@ class MailBridge:
             username = f.get('username','').strip(); password = f.get('password','')
             folder = f.get('folder','INBOX').strip(); port = int(f.get('port','993'))
             include = f.get('body') == 'yes'
+            include_attachments = f.get('attachments') == 'yes'
             if not (0 < len(username) <= 320 and 0 < len(password) <= 512 and 0 < len(folder) <= 100) or any(c in username+folder for c in '\r\n\x00'):
                 raise ValueError('Invalid fields')
             with imap_connect(host, port, username, password) as client:
@@ -253,11 +333,12 @@ class MailBridge:
                 cur.execute('SELECT COUNT(*) FROM linked_mailboxes WHERE user_id<>%s', (uid,))
                 if int(cur.fetchone()[0]) >= MAX_ACCOUNTS:
                     return _response('<h1>وصلنا للحد الحالي لصناديق البريد</h1><p>اطلب من مدير البوت زيادة السعة.</p>', 409)
-                cur.execute('''INSERT INTO linked_mailboxes(user_id,generation,host,port,username,credential,folder,include_body,uidvalidity,last_uid)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET
+                cur.execute('''INSERT INTO linked_mailboxes(user_id,generation,host,port,username,credential,folder,include_body,include_attachments,uidvalidity,last_uid)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET
                     generation=excluded.generation,host=excluded.host,port=excluded.port,username=excluded.username,
                     credential=excluded.credential,folder=excluded.folder,include_body=excluded.include_body,
-                    uidvalidity=excluded.uidvalidity,last_uid=excluded.last_uid,linked_at=now()''', (uid,generation,host,port,username,encrypted,folder,include,validity,cursor))
+                    include_attachments=excluded.include_attachments,delivery_uid=NULL,delivery_step=0,
+                    uidvalidity=excluded.uidvalidity,last_uid=excluded.last_uid,linked_at=now()''', (uid,generation,host,port,username,encrypted,folder,include,include_attachments,validity,cursor))
             try:
                 self.bot.send_message(uid, '✅ تم ربط صندوق البريد. ستصلك الرسائل الجديدة في هذه المحادثة فقط. لإدارة الربط استخدم /mail.', protect_content=True)
             except Exception:
@@ -315,7 +396,7 @@ class MailBridge:
                         if actual != validity:
                             cursor = int(selected[b'UIDNEXT']) - 1
                             with lock.cursor() as cur:
-                                cur.execute('UPDATE linked_mailboxes SET uidvalidity=%s,last_uid=%s WHERE user_id=%s AND generation=%s',(actual,cursor,uid,generation))
+                                cur.execute('UPDATE linked_mailboxes SET uidvalidity=%s,last_uid=%s,delivery_uid=NULL,delivery_step=0 WHERE user_id=%s AND generation=%s',(actual,cursor,uid,generation))
                             validity = actual
                         retry = 5
                         while not self.stop.is_set():
@@ -324,14 +405,18 @@ class MailBridge:
                                 if not cur.fetchone(): return
                             for mail_uid in sorted(x for x in client.search(['UID', f'{cursor+1}:*']) if x > cursor)[:50]:
                                 with lock.cursor() as cur:
-                                    cur.execute('SELECT 1 FROM linked_mailboxes WHERE user_id=%s AND generation=%s',(uid,generation))
-                                    if not cur.fetchone(): return
-                                # Read only and never mark as seen. Avoid large attachments.
+                                    cur.execute('SELECT include_attachments,delivery_uid,delivery_step FROM linked_mailboxes WHERE user_id=%s AND generation=%s',(uid,generation))
+                                    settings = cur.fetchone()
+                                if settings is None: return
+                                with_files, pending_uid, step = settings
+                                step = step if pending_uid == mail_uid else 0
+                                # Read only and never mark as seen. Bound MIME size and memory use.
                                 size = client.fetch([mail_uid], ['RFC822.SIZE']).get(mail_uid,{}).get(b'RFC822.SIZE',0)
                                 if not size:
-                                    with lock.cursor() as cur: cur.execute('UPDATE linked_mailboxes SET last_uid=%s WHERE user_id=%s AND generation=%s',(mail_uid,uid,generation))
+                                    with lock.cursor() as cur: cur.execute('UPDATE linked_mailboxes SET last_uid=%s,delivery_uid=NULL,delivery_step=0 WHERE user_id=%s AND generation=%s',(mail_uid,uid,generation))
                                     cursor = mail_uid; continue
-                                truncated = size > 1024*1024 or not include
+                                full = (with_files and size <= MAX_RAW_WITH_FILES) or (include and size <= 1024*1024)
+                                truncated = not full
                                 part = 'BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)]' if truncated else 'BODY.PEEK[]'
                                 fetched = client.fetch([mail_uid], [part]).get(mail_uid,{})
                                 raw = next((v for k,v in fetched.items() if isinstance(k,bytes) and k.startswith(b'BODY[') and isinstance(v,bytes)),None)
@@ -339,9 +424,46 @@ class MailBridge:
                                 notice = mail_text(raw,include,truncated)
                                 if len(notice.encode("utf-16-le")) > 7600:
                                     notice = notice.encode("utf-16-le")[:7480].decode("utf-16-le", errors="ignore") + "\n… افتح بريدك لقراءة الباقي."
-                                self.bot.send_message(uid, notice, disable_web_page_preview=True, protect_content=True)
+                                if with_files and truncated:
+                                    notice += '\n\nالمرفقات غير متاحة لأن حجم البريد يتجاوز الحد. افتح صندوقك الأصلي.'
+                                def save_step(value):
+                                    with lock.cursor() as cur:
+                                        cur.execute('UPDATE linked_mailboxes SET delivery_uid=%s,delivery_step=%s WHERE user_id=%s AND generation=%s',(mail_uid,value,uid,generation))
+                                if step == 0:
+                                    self.bot.send_message(uid, notice, disable_web_page_preview=True, protect_content=True)
+                                    save_step(1)
+                                if with_files and full:
+                                    files, skipped = _attachments(raw)
+                                    for idx, (filename, data) in enumerate(files, 2):
+                                        if step >= idx: continue
+                                        with lock.cursor() as cur:
+                                            cur.execute('SELECT include_attachments FROM linked_mailboxes WHERE user_id=%s AND generation=%s',(uid,generation))
+                                            current = cur.fetchone()
+                                        if current is None: return
+                                        if not current[0] or self.stop.is_set(): break
+                                        stream = io.BytesIO(data)
+                                        stream.name = filename
+                                        try:
+                                            # Send as original files, including photos, without
+                                            # examining, executing or uploading to the AI provider.
+                                            self.bot.send_document(uid, stream, caption='📎 مرفق من البريد', protect_content=True)
+                                        except ApiTelegramException as exc:
+                                            if getattr(exc, 'error_code', None) != 400: raise
+                                            self.bot.send_message(uid, '⚠️ تعذر إرسال أحد المرفقات؛ افتح صندوق بريدك لعرضه.', protect_content=True)
+                                        finally:
+                                            stream.close()
+                                        save_step(idx)
+                                    if skipped and step < len(files) + 2:
+                                        with lock.cursor() as cur:
+                                            cur.execute('SELECT include_attachments FROM linked_mailboxes WHERE user_id=%s AND generation=%s',(uid,generation))
+                                            current = cur.fetchone()
+                                        if current is None: return
+                                        if current[0] and not self.stop.is_set():
+                                            self.bot.send_message(uid, f'⚠️ لم يتم نقل {skipped} من المرفقات بسبب الحجم أو الصيغة. افتح صندوق البريد لعرضها.', protect_content=True)
+                                            save_step(len(files)+2)
+                                if self.stop.is_set(): return
                                 with lock.cursor() as cur:
-                                    cur.execute('UPDATE linked_mailboxes SET last_uid=%s WHERE user_id=%s AND generation=%s',(mail_uid,uid,generation))
+                                    cur.execute('UPDATE linked_mailboxes SET last_uid=%s,delivery_uid=NULL,delivery_step=0 WHERE user_id=%s AND generation=%s',(mail_uid,uid,generation))
                                 cursor = mail_uid
                             if client.has_capability('IDLE'):
                                 client.idle()
