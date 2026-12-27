@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 import requests
 from telebot import types
+from telebot.apihelper import ApiTelegramException
 
 log=logging.getLogger(__name__)
 PRICES={100:2639,150:3949,250:6599,350:9199,500:13199,750:19799,1000:26399,1500:39499,2500:65999,5000:131999,10000:263999}
@@ -34,6 +35,9 @@ def init_schema(connect):
         c.execute("""CREATE TABLE IF NOT EXISTS nahi_star_receipts(
           charge_id TEXT PRIMARY KEY,payload TEXT,user_id BIGINT,currency TEXT,stars INTEGER,
           order_id BIGINT,state TEXT NOT NULL,received_at TIMESTAMPTZ DEFAULT now())""")
+        c.execute('ALTER TABLE nahi_star_orders ADD COLUMN IF NOT EXISTS menu_message_id BIGINT')
+        c.execute('ALTER TABLE nahi_star_orders ADD COLUMN IF NOT EXISTS invoice_message_id BIGINT')
+        c.execute('CREATE UNIQUE INDEX IF NOT EXISTS nahi_star_orders_menu ON nahi_star_orders(user_id,menu_message_id) WHERE menu_message_id IS NOT NULL')
         c.execute('CREATE INDEX IF NOT EXISTS nahi_star_orders_uid ON nahi_star_orders(user_id,id DESC)')
 
 def private(m):
@@ -94,11 +98,37 @@ class StarGateway:
     def terms(self,m):
         if private(m):self.bot.send_message(m.chat.id,TERMS)
 
-    def catalog(self,uid):
+    def _menu(self,uid,text,k,q=None):
+        if q is None:
+            return self.bot.send_message(uid,text,reply_markup=k)
+        try:
+            return self.bot.edit_message_text(text,chat_id=uid,message_id=q.message.message_id,reply_markup=k)
+        except ApiTelegramException as exc:
+            if getattr(exc,'error_code',None)!=400:raise
+            if 'message is not modified' in str(exc).lower():return
+            # An old or noneditable menu may be replaced only after the new menu exists.
+            msg=self.bot.send_message(uid,text,reply_markup=k)
+            self._delete_menu(uid,q.message.message_id)
+            return msg
+
+    def _delete_menu(self,uid,message_id):
+        try:self.bot.delete_message(uid,message_id)
+        except Exception:pass
+
+    def catalog(self,uid,q=None):
         k=types.InlineKeyboardMarkup(row_width=1)
         for stars,amount in PRICES.items():
             k.add(types.InlineKeyboardButton(f'{amount:,} د.ع · {stars:,} ⭐',callback_data=f'nahi_gift:{stars}'))
-        self.bot.send_message(uid,'🎁 بطاقات هدايا NAHI\n'+TERMS+'\nالأسعار المعتمدة لحزم النجوم في العراق:',reply_markup=k)
+        k.add(types.InlineKeyboardButton('📋 بطاقاتي',callback_data='nahi_gift:mine'))
+        k.add(types.InlineKeyboardButton('معلومات الاستخدام',callback_data='nahi_gift:terms'))
+        return self._menu(uid,'🎁 بطاقات هدايا NAHI\nاختر فئة البطاقة. الرصيد لخدمات NAHI فقط، غير قابل للسحب والتحويل النقدي.',k,q)
+
+    def details(self,uid,stars,q):
+        amount=PRICES[stars]
+        k=types.InlineKeyboardMarkup(row_width=1)
+        k.add(types.InlineKeyboardButton(f'⭐ ادفع {stars:,} نجمة',callback_data=f'nahi_gift:pay:{stars}'))
+        k.add(types.InlineKeyboardButton('« رجوع',callback_data='nahi_gift:shop'))
+        self._menu(uid,f'🎁 بطاقة هدية NAHI\n\nقيمة البطاقة: {amount:,} د.ع\nالسعر: {stars:,} ⭐\n\nيصل الكود بعد تأكيد الدفع. يُستخدم مرة واحدة داخل محفظة NAHI.',k,q)
 
     def shop(self,m):
         if private(m):self.catalog(m.chat.id)
@@ -108,19 +138,60 @@ class StarGateway:
             self.bot.answer_callback_query(q.id,'استخدم المحادثة الخاصة');return
         uid=q.from_user.id;kind=q.data.split(':',1)[1]
         if kind=='shop':
-            self.bot.answer_callback_query(q.id);self.catalog(uid);return
-        if not kind.isdigit() or int(kind) not in PRICES:
+            self.bot.answer_callback_query(q.id);self.catalog(uid,q);return
+        if kind=='terms':
+            self.bot.answer_callback_query(q.id)
+            k=types.InlineKeyboardMarkup();k.add(types.InlineKeyboardButton('« رجوع',callback_data='nahi_gift:shop'))
+            self._menu(uid,TERMS,k,q);return
+        if kind=='mine':
+            self.bot.answer_callback_query(q.id)
+            k=types.InlineKeyboardMarkup();k.add(types.InlineKeyboardButton('« رجوع',callback_data='nahi_gift:shop'))
+            # Display only order identifiers/statuses in the editable menu.
+            # The actual private gift code is still delivered with protect_content.
+            with self.connect() as conn,conn.cursor() as c:
+                c.execute("SELECT id,stars,amount,state FROM nahi_star_orders WHERE user_id=%s AND state<>'pending' ORDER BY id DESC LIMIT 10",(uid,))
+                rows=c.fetchall()
+            statuses={'paid':'قيد الإصدار','issued':'صادرة','refunded':'مستردة','refund_pending':'استرداد قيد المعالجة','review':'قيد المراجعة'}
+            text='بطاقاتك:\n'+('\n'.join(f'#{i}: {a:,} د.ع · {st:,} ⭐ · {statuses.get(state,state)}' for i,st,a,state in rows) if rows else 'لا توجد بطاقات مدفوعة.')
+            self._menu(uid,text+'\n\nلعرض الأكواد الخاصة بأمان استخدم /mycards.',k,q);return
+        if kind=='invoiceback':
+            with self.connect() as conn,conn.cursor() as c:
+                c.execute("UPDATE nahi_star_orders SET expires_at=now() WHERE user_id=%s AND invoice_message_id=%s AND state='pending' AND checkout_id IS NULL RETURNING id",(uid,q.message.message_id))
+                cancelled=c.fetchone()
+            if not cancelled:
+                self.bot.answer_callback_query(q.id,'لا يمكن إلغاء فاتورة قيد الدفع أو مدفوعة',show_alert=True);return
+            self.bot.answer_callback_query(q.id);self.catalog(uid);self._delete_menu(uid,q.message.message_id);return
+        if kind.isdigit() and int(kind) in PRICES:
+            self.bot.answer_callback_query(q.id);self.details(uid,int(kind),q);return
+        if not kind.startswith('pay:'):
             self.bot.answer_callback_query(q.id,'الفئة غير صالحة');return
-        stars=int(kind);amount=PRICES[stars]
+        raw=kind.split(':',1)[1]
+        if not raw.isdigit() or int(raw) not in PRICES:
+            self.bot.answer_callback_query(q.id,'الفئة غير صالحة');return
+        stars=int(raw);amount=PRICES[stars]
         try:self.request('health')
         except Exception:
             self.bot.answer_callback_query(q.id,'خدمة إصدار البطاقات غير متاحة الآن',show_alert=True);return
-        payload=secrets.token_urlsafe(24)
         with self.connect() as conn,conn.cursor() as c:
-            c.execute('INSERT INTO nahi_star_orders(payload,user_id,stars,amount) VALUES(%s,%s,%s,%s)',(payload,uid,stars,amount))
+            c.execute('SELECT payload,stars,state,invoice_message_id FROM nahi_star_orders WHERE user_id=%s AND menu_message_id=%s FOR UPDATE',(uid,q.message.message_id))
+            prior=c.fetchone()
+            if prior:
+                payload,old_stars,state,invoice=prior
+                if old_stars!=stars or state!='pending' or invoice:
+                    self.bot.answer_callback_query(q.id,'الفاتورة موجودة بالفعل');return
+            else:
+                payload=secrets.token_urlsafe(24)
+                c.execute('INSERT INTO nahi_star_orders(payload,user_id,stars,amount,menu_message_id) VALUES(%s,%s,%s,%s,%s)',(payload,uid,stars,amount,q.message.message_id))
         self.bot.answer_callback_query(q.id)
-        self.bot.send_invoice(chat_id=uid,title='بطاقة هدية NAHI',description=f'رصيد {amount:,} د.ع لخدمات NAHI فقط. بطاقة رقمية غير قابلة للسحب أو التحويل النقدي. الكود يُرسل بعد الدفع.',
-            invoice_payload=payload,provider_token='',currency='XTR',prices=[types.LabeledPrice(label='بطاقة هدية NAHI',amount=stars)],start_parameter='giftcards')
+        k=types.InlineKeyboardMarkup(row_width=1)
+        k.add(types.InlineKeyboardButton(f'ادفع {stars:,} ⭐',pay=True))
+        k.add(types.InlineKeyboardButton('« رجوع',callback_data='nahi_gift:invoiceback'))
+        invoice=self.bot.send_invoice(chat_id=uid,title='بطاقة هدية NAHI',description=f'رصيد {amount:,} د.ع لخدمات NAHI فقط. بطاقة رقمية غير قابلة للسحب أو التحويل النقدي. الكود يُرسل بعد الدفع.',
+            invoice_payload=payload,provider_token='',currency='XTR',prices=[types.LabeledPrice(label='بطاقة هدية NAHI',amount=stars)],start_parameter='giftcards',reply_markup=k)
+        with self.connect() as conn,conn.cursor() as c:
+            c.execute('UPDATE nahi_star_orders SET invoice_message_id=%s WHERE payload=%s',(invoice.message_id,payload))
+        # Official invoices are not editable text. Keep the invoice and remove the old menu only.
+        self._delete_menu(uid,q.message.message_id)
 
     def pre_checkout(self,q):
         ok=False
