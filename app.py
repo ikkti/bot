@@ -8,6 +8,8 @@ import logging
 import base64
 import mimetypes
 import re
+import hmac
+from urllib.parse import urlsplit
 
 import requests
 from flask import Flask, request, jsonify
@@ -55,11 +57,24 @@ CLOUDFLARE_VISION_MODEL = os.environ.get(
 
 SECRET_KEY = os.environ.get("SECRET_KEY", "").strip()
 
+# Altare supplies the public HTTPS origin as ALTARE_URL; never put the bot token in a URL.
 APP_NAME = os.environ.get("FLY_APP_NAME", "")
-DEFAULT_HOST = f"https://{APP_NAME}.fly.dev" if APP_NAME else "http://localhost:8080"
-WEBHOOK_HOST = os.environ.get("WEBHOOK_HOST", DEFAULT_HOST).rstrip("/")
-WEBHOOK_PATH = f"/webhook/{TOKEN}" if TOKEN else "/webhook"
-WEBHOOK_URL = f"{WEBHOOK_HOST}{WEBHOOK_PATH}"
+DEFAULT_HOST = f"https://{APP_NAME}.fly.dev" if APP_NAME else ""
+WEBHOOK_HOST = (os.environ.get("WEBHOOK_HOST") or os.environ.get("ALTARE_URL") or DEFAULT_HOST).strip().rstrip("/")
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+WEBHOOK_PATH = "/webhook"
+WEBHOOK_URL = f"{WEBHOOK_HOST}{WEBHOOK_PATH}" if WEBHOOK_HOST else ""
+
+
+def webhook_configured():
+    try:
+        host = urlsplit(WEBHOOK_HOST)
+        return bool(TOKEN and re.fullmatch(r"[A-Za-z0-9_-]{32,256}", WEBHOOK_SECRET)
+                    and host.scheme == "https" and host.hostname and not host.username
+                    and not host.password and not host.path and not host.query and not host.fragment)
+    except ValueError:
+        return False
+
 
 BOT_NAME = os.environ.get("BOT_NAME", "مريم محمد جاسم الياسري💙🎀")
 ENDPOINT_PATH = "/api/bot"
@@ -277,39 +292,40 @@ def send_long(chat_id, text):
 # ============================================================
 @app.route(WEBHOOK_PATH, methods=["POST"])
 def webhook():
-    if not bot:
+    if not bot or not webhook_configured():
         return "Bot disabled", 503
+    supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not hmac.compare_digest(supplied.encode("utf-8"), WEBHOOK_SECRET.encode("ascii")):
+        return "Forbidden", 403
     try:
         raw = request.get_data().decode("utf-8")
         update = telebot.types.Update.de_json(raw)
         if update:
             bot.process_new_updates([update])
         return "OK", 200
-    except Exception as exc:
-        logger.exception("Webhook error: %s", exc)
+    except Exception:
+        logger.warning("Telegram webhook processing failed")
         return "Error", 500
 
 
 @app.route("/")
+@app.route("/healthz")
 def index():
-    return jsonify({
-        "status": "online",
-        "bot": BOT_NAME,
-        "webhook": WEBHOOK_URL
-    })
+    # Health check does not expose tokens, webhook URLs or credentials.
+    return jsonify({"status": "online", "bot": BOT_NAME,
+                    "webhook_ready": webhook_configured()})
 
 
-@app.route("/setwebhook")
-def set_webhook():
-    if not bot:
-        return jsonify({"ok": False, "error": "Token missing"}), 503
-    try:
-        bot.remove_webhook()
-        time.sleep(0.5)
-        res = bot.set_webhook(url=WEBHOOK_URL)
-        return jsonify({"ok": True, "webhook_url": WEBHOOK_URL, "result": bool(res)})
-    except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 500
+def register_webhook():
+    """Register only on explicit cutover; never run from a public HTTP endpoint."""
+    if os.environ.get("ALTARE_ENV", "").lower() == "preview":
+        raise RuntimeError("Webhook registration is forbidden on preview deployments")
+    if not bot or not webhook_configured():
+        raise RuntimeError("Set TELEGRAM_BOT_TOKEN, WEBHOOK_SECRET and a valid HTTPS WEBHOOK_HOST or ALTARE_URL")
+    if not bot.set_webhook(url=WEBHOOK_URL, secret_token=WEBHOOK_SECRET):
+        raise RuntimeError("Telegram webhook registration failed")
+    logger.info("Telegram webhook registered")
+
 
 # ============================================================
 # Telegram Handlers (Pure Conversational Bot)
@@ -343,7 +359,7 @@ if bot:
             reply = ask_vision(prompt, raw, "image/jpeg")
             send_long(message.chat.id, reply or "⚠️ لم أتمكن من استخراج تفاصيل الصورة.")
         except Exception as exc:
-            bot.reply_to(message, f"⚠️ خطأ أثناء تحليل الصورة: {exc}")
+            bot.reply_to(message, "⚠️ خطأ أثناء تحليل الصورة.")
 
     @bot.message_handler(content_types=["document"])
     def handle_document(message):
@@ -361,7 +377,7 @@ if bot:
             reply = ask_ai(prompt)
             send_long(message.chat.id, reply or "⚠️ تعذر التحليل.")
         except Exception as exc:
-            bot.reply_to(message, f"⚠️ حدث خطأ: {exc}")
+            bot.reply_to(message, "⚠️ حدث خطأ أثناء تحليل الملف.")
 
     @bot.message_handler(content_types=["text"])
     def handle_text(message):

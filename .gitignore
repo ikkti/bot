@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+bot_data.json
+bot_data.json.tmp
+__pycache__/
+*.pyc
