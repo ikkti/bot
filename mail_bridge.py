@@ -146,7 +146,7 @@ def _response(content, code=200, script='', nonce=None):
     nonce = nonce or secrets.token_urlsafe(18)
     page = f'''<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>صندوق بريد NAHID AI</title><style nonce="{nonce}">*{{box-sizing:border-box}}body{{margin:0;background:#eef2fb;color:#17233d;font:16px system-ui,sans-serif}}main{{max-width:490px;margin:20px auto;padding:22px;background:#fff;border-radius:20px;box-shadow:0 8px 36px #19336a18}}h1{{font-size:24px}}label{{display:block;margin:14px 0 5px;font-weight:600}}input:not([type=checkbox]){{width:100%;padding:13px;border:1px solid #cad4e6;border-radius:11px;background:#f7f9ff;font:16px system-ui}}input[type=checkbox]{{margin-left:8px}}button{{width:100%;background:#2563eb;color:white;border:0;padding:14px;border-radius:12px;font:600 16px system-ui;margin-top:18px}}button:disabled{{opacity:.45}}small,p{{line-height:1.65}}small{{color:#4d5e80}}.note{{background:#eef4ff;border-radius:12px;padding:12px}}.error{{color:#a02121}}.ltr{{direction:ltr;text-align:left}}</style></head><body><main>{content}</main>{script}</body></html>'''
     r = Response(page, status=code, mimetype='text/html')
-    r.headers.update({'Cache-Control':'no-store, max-age=0','Pragma':'no-cache','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Content-Security-Policy':f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"})
+    r.headers.update({'Cache-Control':'no-store, max-age=0','Pragma':'no-cache','Referrer-Policy':'same-origin','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Content-Security-Policy':f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"})
     return r
 
 
@@ -212,8 +212,16 @@ class MailBridge:
             content = '''<h1>📩 ربط صندوق بريدك</h1><p class="note">هذا الرابط مخصص لحسابك في تيليجرام، وتنتهي صلاحيته بعد 10 دقائق. لن ننقل الرسائل القديمة ولن نغير حالة قراءتها.</p><form method="post" action="/mail/setup" autocomplete="off"><input type="hidden" name="token" id="link-token"><label>خادم البريد الوارد IMAP</label><input class="ltr" name="host" maxlength="253" placeholder="imap.example.com" required><label>المنفذ (TLS)</label><input class="ltr" name="port" value="993" inputmode="numeric" readonly><label>البريد أو اسم مستخدم الصندوق</label><input class="ltr" name="username" maxlength="320" placeholder="info@krar.top" required autocapitalize="none"><label>كلمة مرور البريد أو كلمة مرور التطبيق</label><input class="ltr" name="password" type="password" maxlength="512" autocomplete="new-password" required><label>المجلد</label><input class="ltr" name="folder" value="INBOX" maxlength="100" required><label><input type="checkbox" name="body" value="yes" checked>إرسال نص الرسالة إلى تيليجرام (بدون مرفقات)</label><small>محادثات البوت في تيليجرام ليست مشفرة من طرف إلى طرف. يمكنك اختيار العنوان والمرسل فقط بإلغاء هذا الخيار. كلمة المرور مشفرة في الخادم ولا تُرسل إلى تيليجرام.</small><label><input required type="checkbox" name="consent" value="yes">أنا أملك هذا الصندوق أو مخوّل بربطه وأوافق على وصول رسائله إلى محادثتي الخاصة.</label><button id="save" disabled>ربط صندوق البريد</button><p id="status" class="error">افتح الصفحة من زر صندوق البريد في البوت.</p></form>'''
             script = f'''<script nonce="{nonce}">const token=location.hash.slice(1);if(/^[A-Za-z0-9_-]{{40,64}}$/.test(token)){{document.getElementById('link-token').value=token;document.getElementById('save').disabled=false;document.getElementById('status').textContent='';history.replaceState(null,'',location.pathname);}}</script>'''
             return _response(content, script=script, nonce=nonce)
-        if (request.content_length or 0) > 12000 or (request.headers.get('Origin') and request.headers.get('Origin') != self.origin):
-            return _response('<h1>طلب غير صالح</h1>', 400)
+        if (request.content_length or 0) > 12000:
+            return _response('<h1>حجم الطلب غير صالح</h1><p>افتح رابطاً جديداً من /mail.</p>', 400)
+        # Telegram's Android in-app browser may send a null Origin for a
+        # same-origin form submission. Reject explicit external origins and
+        # cross-site fetches; the one-time token below is mandatory even
+        # when the browser omits Origin or reports an opaque origin.
+        origin = request.headers.get('Origin')
+        fetch_site = request.headers.get('Sec-Fetch-Site')
+        if origin not in (None, '', 'null', self.origin) or fetch_site in ('cross-site', 'same-site'):
+            return _response('<h1>مصدر الطلب غير صالح</h1><p>افتح رابطاً جديداً من /mail في البوت.</p>', 400)
         f = request.form
         token = f.get('token','')
         if not TOKEN_RE.fullmatch(token) or f.get('consent') != 'yes':
