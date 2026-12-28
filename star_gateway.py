@@ -147,7 +147,7 @@ class StarGateway:
             self.bot.answer_callback_query(q.id)
             k=types.InlineKeyboardMarkup();k.add(types.InlineKeyboardButton('« رجوع',callback_data='nahi_gift:shop'))
             # Display only order identifiers/statuses in the editable menu.
-            # The actual private gift code is still delivered with protect_content.
+            # Gift codes remain in the purchaser’s private chat and can be copied for redemption.
             with self.connect() as conn,conn.cursor() as c:
                 c.execute("SELECT id,stars,amount,state FROM nahi_star_orders WHERE user_id=%s AND state<>'pending' ORDER BY id DESC LIMIT 10",(uid,))
                 rows=c.fetchall()
@@ -249,7 +249,7 @@ class StarGateway:
                     c.execute("UPDATE nahi_star_orders SET state='issued' WHERE id=%s",(oid,))
             k=types.InlineKeyboardMarkup()
             k.add(types.InlineKeyboardButton('استرداد البطاقة في NAHI',url=WALLET_URL))
-            if self.notify(uid,f'🎁 بطاقتك NAHI #{oid}\nالرصيد: {amount:,} د.ع\nالنجوم المدفوعة: {stars:,} ⭐\n\nالكود: {code_format(key)}\n\nاستخدمه مرة واحدة داخل محفظة NAHI. احتفظ به بسرية.',reply_markup=k,protect_content=True):
+            if self.notify(uid,f'🎁 بطاقتك NAHI #{oid}\nالرصيد: {amount:,} د.ع\nالنجوم المدفوعة: {stars:,} ⭐\n\nالكود: {code_format(key)}\n\nاستخدمه مرة واحدة داخل محفظة NAHI. احتفظ به بسرية.',reply_markup=k,protect_content=False):
                 with self.connect() as conn,conn.cursor() as c:
                     c.execute('UPDATE nahi_star_orders SET notified_at=now() WHERE id=%s AND state=%s',(oid,'issued'))
                 return True
@@ -272,7 +272,7 @@ class StarGateway:
                     elif actual=='redeemed':txt+='\nمستردة داخل NAHI.'
                     elif actual!='issued':txt+='\nالبطاقة غير متاحة.'
                 except Exception:txt+='\nتعذر التحقق من البطاقة الآن.'
-            self.bot.send_message(m.chat.id,txt,protect_content=True)
+            self.bot.send_message(m.chat.id,txt,protect_content=False)
 
     def support(self,m):
         if not private(m):return
