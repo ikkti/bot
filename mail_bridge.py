@@ -271,7 +271,7 @@ class MailBridge:
         self.bot.send_message(q.from_user.id,
             '✅ تم تفعيل نقل الصور والمرفقات من الرسائل الجديدة إلى محادثتك الخاصة. الحد 10 MB للملف و15 MB للرسالة. المرفقات تُرسل كملفات أصلية، ولا تُخزن في الخادم. لا تفتح ملفات مجهولة المصدر. للإيقاف استخدم /mail.'
             if enable else 'تم إيقاف نقل الصور والمرفقات. ستبقى إشعارات البريد النصية تعمل.',
-            protect_content=True)
+            protect_content=False)
 
     def disconnect(self, q):
         if not q.message or q.message.chat.type != 'private' or q.message.chat.id != q.from_user.id:
@@ -340,7 +340,7 @@ class MailBridge:
                     include_attachments=excluded.include_attachments,delivery_uid=NULL,delivery_step=0,
                     uidvalidity=excluded.uidvalidity,last_uid=excluded.last_uid,linked_at=now()''', (uid,generation,host,port,username,encrypted,folder,include,include_attachments,validity,cursor))
             try:
-                self.bot.send_message(uid, '✅ تم ربط صندوق البريد. ستصلك الرسائل الجديدة في هذه المحادثة فقط. لإدارة الربط استخدم /mail.', protect_content=True)
+                self.bot.send_message(uid, '✅ تم ربط صندوق البريد. ستصلك الرسائل الجديدة في هذه المحادثة فقط. لإدارة الربط استخدم /mail.', protect_content=False)
             except Exception:
                 pass
             return _response('<h1>✅ تم الربط بنجاح</h1><p>ارجع إلى البوت. ستصلك الرسائل الجديدة هنا في محادثتك الخاصة.</p>')
@@ -430,7 +430,7 @@ class MailBridge:
                                     with lock.cursor() as cur:
                                         cur.execute('UPDATE linked_mailboxes SET delivery_uid=%s,delivery_step=%s WHERE user_id=%s AND generation=%s',(mail_uid,value,uid,generation))
                                 if step == 0:
-                                    self.bot.send_message(uid, notice, disable_web_page_preview=True, protect_content=True)
+                                    self.bot.send_message(uid, notice, disable_web_page_preview=True, protect_content=False)
                                     save_step(1)
                                 if with_files and full:
                                     files, skipped = _attachments(raw)
@@ -446,10 +446,10 @@ class MailBridge:
                                         try:
                                             # Send as original files, including photos, without
                                             # examining, executing or uploading to the AI provider.
-                                            self.bot.send_document(uid, stream, caption='📎 مرفق من البريد', protect_content=True)
+                                            self.bot.send_document(uid, stream, caption='📎 مرفق من البريد', protect_content=False)
                                         except ApiTelegramException as exc:
                                             if getattr(exc, 'error_code', None) != 400: raise
-                                            self.bot.send_message(uid, '⚠️ تعذر إرسال أحد المرفقات؛ افتح صندوق بريدك لعرضه.', protect_content=True)
+                                            self.bot.send_message(uid, '⚠️ تعذر إرسال أحد المرفقات؛ افتح صندوق بريدك لعرضه.', protect_content=False)
                                         finally:
                                             stream.close()
                                         save_step(idx)
@@ -459,7 +459,7 @@ class MailBridge:
                                             current = cur.fetchone()
                                         if current is None: return
                                         if current[0] and not self.stop.is_set():
-                                            self.bot.send_message(uid, f'⚠️ لم يتم نقل {skipped} من المرفقات بسبب الحجم أو الصيغة. افتح صندوق البريد لعرضها.', protect_content=True)
+                                            self.bot.send_message(uid, f'⚠️ لم يتم نقل {skipped} من المرفقات بسبب الحجم أو الصيغة. افتح صندوق البريد لعرضها.', protect_content=False)
                                             save_step(len(files)+2)
                                 if self.stop.is_set(): return
                                 with lock.cursor() as cur:
